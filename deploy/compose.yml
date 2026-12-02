@@ -1,0 +1,61 @@
+services:
+  nook:
+    image: ${NOOK_IMAGE:?Set NOOK_IMAGE in .env to the image for your release}
+    init: true
+    restart: unless-stopped
+    environment:
+      - NOOK_PUBLIC_URL=${NOOK_PUBLIC_URL:?Set NOOK_PUBLIC_URL in your environment file}
+      - NOOK_APP_URL_TEMPLATE=${NOOK_APP_URL_TEMPLATE:?Set NOOK_APP_URL_TEMPLATE in your environment file}
+      - NOOK_DATA_DIR=/data
+      - NOOK_PORT=${NOOK_PORT:-8080}
+      - NOOK_CONTROL_API_URL
+      - NOOK_SIGN_IN_URL
+      - NOOK_ALLOW_GUEST_UPLOADS
+      - NOOK_ALLOW_LOOPBACK_CLIENTS
+      - NOOK_LIMIT_ACTION_WORKERS
+      - NOOK_LIMIT_APP_BYTES
+      - NOOK_LIMIT_APP_ROWS
+      - NOOK_LIMIT_ARTIFACT_BYTES
+      - NOOK_LIMIT_CONNECTIONS
+      - NOOK_LIMIT_CONNECTIONS_PER_ADDRESS
+      - NOOK_LIMIT_FILE_BYTES
+      - NOOK_LIMIT_REQUEST_BODY_BYTES
+      - NOOK_LIMIT_STORAGE_BYTES_PER_OWNER
+      - NOOK_LIMIT_SUBSCRIPTIONS_PER_CONNECTION
+      - NOOK_LIMIT_TRANSACTION_MS
+      - NOOK_WATCHDOG_MS
+      # Traefik is the one proxy in front and adds the client address to X-Forwarded-For; rate limits and logs use it.
+      - NOOK_TRUSTED_PROXY=true
+      - NOOK_OWNER_LOGIN
+      - NOOK_OWNER_PASSWORD_FILE
+    secrets:
+      - nook_owner_password
+    volumes:
+      - nook_data:/data
+    networks:
+      - proxy
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: "${TRAEFIK_NETWORK:-proxy}"
+      traefik.http.services.nook.loadbalancer.server.port: "${NOOK_PORT:-8080}"
+      traefik.http.routers.nook-platform.rule: "Host(`${NOOK_PLATFORM_HOST:?Set NOOK_PLATFORM_HOST in your environment file}`)"
+      traefik.http.routers.nook-platform.entrypoints: "${TRAEFIK_HTTPS_ENTRYPOINT:-websecure}"
+      traefik.http.routers.nook-platform.tls: "true"
+      traefik.http.routers.nook-platform.service: "nook"
+      traefik.http.routers.nook-apps.rule: "HostRegexp(`${NOOK_APP_HOST_REGEX:?Set NOOK_APP_HOST_REGEX in your environment file}`)"
+      traefik.http.routers.nook-apps.entrypoints: "${TRAEFIK_HTTPS_ENTRYPOINT:-websecure}"
+      traefik.http.routers.nook-apps.tls: "true"
+      traefik.http.routers.nook-apps.service: "nook"
+
+secrets:
+  # Once the server creates the first owner, clear the bootstrap settings and empty this file. Compose still needs it for the mount.
+  nook_owner_password:
+    file: ${NOOK_OWNER_PASSWORD_HOST_FILE:-./owner-password.txt}
+
+volumes:
+  nook_data:
+
+networks:
+  proxy:
+    external: true
+    name: ${TRAEFIK_NETWORK:-proxy}

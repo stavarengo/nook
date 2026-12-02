@@ -1,0 +1,32 @@
+# Used by scripts/e2e.mjs on top of deploy/compose.local.yml: the local Traefik, with an entry-point middleware that replaces
+# Content-Security-Policy and deletes X-Frame-Options on every response, as a common hardening snippet does.
+services:
+  traefik:
+    command: !override
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=${COMPOSE_PROJECT_NAME:-nook-e2e}_proxy
+      - --providers.docker.constraints=Label(`com.docker.compose.project`,`${COMPOSE_PROJECT_NAME:-nook-e2e}`)
+      - --providers.file.directory=/etc/traefik/dynamic
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.websecure.http.middlewares=rewrite-headers@file
+      - --log.level=WARN
+    configs: !override
+      - source: traefik_tls
+        target: /etc/traefik/dynamic/tls.yml
+      - source: traefik_rewrite_headers
+        target: /etc/traefik/dynamic/rewrite-headers.yml
+
+configs:
+  traefik_rewrite_headers:
+    content: |
+      http:
+        middlewares:
+          rewrite-headers:
+            headers:
+              contentSecurityPolicy: "default-src 'self'"
+              customResponseHeaders:
+                X-Frame-Options: ""

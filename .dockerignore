@@ -1,0 +1,22 @@
+.git
+node_modules
+dist
+tmp
+tests
+*.tsbuildinfo
+/nook-*.tgz
+# Local settings, credentials and keys, at any depth, so they never reach the builder. The released image is checked against the package, which holds only tracked files.
+**/.nook
+**/.env
+**/.env.*
+**/.npmrc
+**/*[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]*.[Tt][Xx][Tt]
+**/*.pem
+**/*.key
+**/id_rsa*
+**/id_ecdsa*
+**/id_ed25519*
+# The settings, passwords and backups that a server set-up creates in deploy/, apart from the two files the package ships.
+/deploy/*
+!/deploy/compose.yml
+!/deploy/.env.example

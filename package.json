@@ -1,0 +1,74 @@
+{
+  "name": "nook",
+  "version": "0.1.0",
+  "description": "Self-hosted server and CLI for small full-stack TypeScript apps, run on a server you host for yourself and the people you invite.",
+  "license": "MIT",
+  "type": "module",
+  "keywords": [
+    "agents",
+    "app-runtime",
+    "cli",
+    "nook"
+  ],
+  "homepage": "https://github.com/stavarengo/nook#readme",
+  "bugs": {
+    "url": "https://github.com/stavarengo/nook/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/stavarengo/nook.git"
+  },
+  "bin": {
+    "nook": "bin/nook.js"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "docs",
+    "templates",
+    "skills",
+    "deploy/compose.yml",
+    "deploy/.env.example",
+    "scripts/backup-volume",
+    "scripts/restore-volume",
+    "STATUS.md",
+    "SECURITY.md",
+    ".github/readme"
+  ],
+  "exports": {
+    "./package.json": "./package.json",
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "packageManager": "pnpm@12.18.0",
+  "private": true,
+  "scripts": {
+    "prepack": "pnpm build",
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.json && node -e \"fs.cpSync('src/platform/console/assets', 'dist/platform/console/assets', { recursive: true })\" && chmod +x dist/cli.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json",
+    "test": "pnpm build && pnpm test:run",
+    "test:run": "node --import ./tests/helpers/guard.ts --test --test-concurrency=1 \"tests/**/*.test.ts\"",
+    "check": "pnpm build && node scripts/check-names.mjs && node scripts/check-settings.mjs && node scripts/check-cli-docs.mjs && node scripts/check-links.mjs && node scripts/check-package.mjs && pnpm typecheck && pnpm test:run"
+  },
+  "dependencies": {
+    "@tailwindcss/oxide": "4.3.3",
+    "esbuild": "^0.28.1",
+    "preact": "^10.28.0",
+    "tailwindcss": "4.3.3",
+    "ws": "^8.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.18.1",
+    "typescript": "^5.9.3"
+  }
+}

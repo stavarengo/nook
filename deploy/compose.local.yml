@@ -1,0 +1,53 @@
+services:
+  nook:
+    labels:
+      traefik.docker.network: "${COMPOSE_PROJECT_NAME:-nook-e2e}_proxy"
+
+  traefik:
+    image: traefik:v3.7.5
+    restart: unless-stopped
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=${COMPOSE_PROJECT_NAME:-nook-e2e}_proxy
+      - --providers.docker.constraints=Label(`com.docker.compose.project`,`${COMPOSE_PROJECT_NAME:-nook-e2e}`)
+      - --providers.file.filename=/etc/traefik/dynamic/tls.yml
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --log.level=WARN
+    ports:
+      - "${NOOK_BIND_ADDR:-127.0.0.1}:${NOOK_HTTP_PORT:-80}:80"
+      - "${NOOK_BIND_ADDR:-127.0.0.1}:${NOOK_HTTPS_PORT:-443}:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${NOOK_TLS_CERT_FILE:?Set NOOK_TLS_CERT_FILE in your local environment file}:/certs/fullchain.pem:ro
+      - ${NOOK_TLS_KEY_FILE:?Set NOOK_TLS_KEY_FILE in your local environment file}:/certs/key.pem:ro
+    configs:
+      - source: traefik_tls
+        target: /etc/traefik/dynamic/tls.yml
+    networks:
+      - proxy
+
+configs:
+  traefik_tls:
+    content: |
+      tls:
+        certificates:
+          - certFile: /certs/fullchain.pem
+            keyFile: /certs/key.pem
+        stores:
+          default:
+            defaultCertificate:
+              certFile: /certs/fullchain.pem
+              keyFile: /certs/key.pem
+
+secrets:
+  # Test stacks supply the bootstrap password through the environment.
+  nook_owner_password: !override
+    environment: NOOK_OWNER_PASSWORD_SECRET
+
+networks:
+  proxy: !override
+    name: ${COMPOSE_PROJECT_NAME:-nook-e2e}_proxy

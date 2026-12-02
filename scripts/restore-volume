@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import uuid
+
+override = Path("compose.override.yml")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True).strip()
+
+
+def config():
+    model = json.loads(docker("compose", "config", "--format", "json"))
+    mounts = [m for m in model["services"]["nook"]["volumes"] if m["target"] == "/data"]
+    require(len(mounts) == 1 and mounts[0].get("source") == "nook_data" and mounts[0]["type"] == "volume",
+            "Expected the Compose volume nook_data at /data.")
+    return model["name"], model["volumes"]["nook_data"]["name"], model["services"]["nook"]["image"]
+
+
+def servers():
+    ids = docker("compose", "ps", "-aq", "nook").split()
+    return json.loads(docker("container", "inspect", *ids)) if ids else []
+
+
+def mounted(server):
+    mounts = [m for m in server["Mounts"] if m["Destination"] == "/data" and m["Type"] == "volume"]
+    require(len(mounts) == 1, "Expected one Docker volume at /data.")
+    return mounts[0]["Name"]
+
+
+def volume_exists(name):
+    return name in docker("volume", "ls", "-q", "--filter", f"name=^{re.escape(name)}$").splitlines()
+
+
+def identity(name):
+    volume, = json.loads(docker("volume", "inspect", "--", name))
+    return {key: volume[key] for key in ("Name", "Driver", "CreatedAt", "Labels", "Options")}
+
+
+def save(path, data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=".", prefix=".nook-restore-", delete=False) as out:
+        json.dump(data, out, indent=2)
+        out.write("\n")
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(out.name, path)
+    os.fsync(directory)
+
+
+def receipt(attempt):
+    require(isinstance(attempt, str) and re.fullmatch(r"[a-f0-9]{32}", attempt), "Use the restore id printed by prepare.")
+    path = Path(f".nook-restore-{attempt}.json")
+    require(not path.is_symlink() and path.is_file(), f"No successful restore recorded for {attempt} in {Path.cwd()}.")
+    return json.loads(path.read_text())
+
+
+def selection(attempt, volume):
+    return {"x-nook-restore": attempt, "volumes": {"nook_data": {"external": True, "name": volume}}}
+
+
+def check_override():
+    if not os.path.lexists(override):
+        return
+    require(not override.is_symlink() and override.is_file(), f"Leave the existing {override} in place. Expected a regular file.")
+    try:
+        current = json.loads(override.read_text())
+    except ValueError:
+        raise ValueError(f"{override} already exists. Left it in place.") from None
+    require(isinstance(current, dict) and "x-nook-restore" in current, f"Unrecognized {override}. Left it in place.")
+    attempt = current["x-nook-restore"]
+    saved = receipt(attempt)
+    require(any(volume and current == selection(attempt, volume["Name"]) for volume in (saved["original"], saved["restored"])),
+            f"Unrecognized {override}. Left it in place.")
+
+
+def hold_original(project, image, name):
+    # Docker keeps a volume while even a stopped container mounts it. Repeated prepares share this reference.
+    label = f"io.nook.restore.hold={project}"
+    ids = docker("container", "ls", "-aq", "--no-trunc", "--filter", f"label={label}", "--filter", f"volume={name}").split()
+    if not ids:
+        return docker("create", "--label", label, "--network", "none", "--mount",
+                      f"type=volume,source={name},target=/data,readonly,volume-nocopy", image, "true")
+    held, = json.loads(docker("container", "inspect", *ids))
+    require(mounted(held) == name and not next(m for m in held["Mounts"] if m["Destination"] == "/data")["RW"],
+            f"Cannot identify the read-only reference to {name}.")
+    return held["Id"]
+
+
+def prepare(archive, project, configured, image):
+    active = servers()
+    require(not active or (len(active) == 1 and mounted(active[0]) == configured), "Compose and the server must agree on the original volume.")
+    original = identity(configured) if active or volume_exists(configured) else None
+    attempt = uuid.uuid4().hex
+    with open(archive, "rb") as source:
+        name = docker("volume", "create", "--label", f"io.nook.restore.project={project}", "--label", f"io.nook.restore.id={attempt}")
+        print(f"Original volume: {configured if original else '(none)'}\nRestoring into volume: {name}", flush=True)
+        subprocess.run(["docker", "run", "--rm", "-i", "--network", "none", "--volume", f"{name}:/data", image,
+                        "sh", "-ec", "mkdir -m 700 /tmp/archive && tar -xf - -C /tmp/archive && nook admin restore --from /tmp/archive/nook-backup --data-dir /data"],
+                       stdin=source, check=True)
+    hold = hold_original(project, image, configured) if original else None
+    require((identity(configured) if volume_exists(configured) else None) == original, "The original volume changed during preparation.")
+    save(f".nook-restore-{attempt}.json", {"project": project, "configured": configured, "original": original, "restored": identity(name), "hold": hold})
+    print(f"Ready. Restore id: {attempt}")
+
+
+def use(attempt, which, project, configured, confirm=None):
+    saved = receipt(attempt)
+    original = saved["original"]
+    old = original["Name"] if original else saved["configured"]
+    new = saved["restored"]["Name"]
+    print(f"Original volume: {old if original else '(none)'}\nRestored volume: {new}\nCompose currently selects: {configured}", flush=True)
+    labels = saved["restored"]["Labels"]
+    require(labels.get("io.nook.restore.id") == attempt and labels.get("io.nook.restore.project") == project and old != new,
+            "This record does not identify a restored volume for this project.")
+    require(project == saved["project"] and configured in (old, new), "This restore belongs to a different project or volume.")
+    active = servers()
+    require(all(mounted(s) in (old, new) for s in active), "The server mounts a volume outside this restore.")
+    if original is None:
+        require(which == "restored", "There was no original volume to reattach or retire.")
+        require(not volume_exists(old), f"Volume {old} appeared after prepare. Inspect it and prepare again.")
+    if which != "original":
+        require(identity(new) == saved["restored"], "The restored volume has changed identity.")
+    path = f".nook-restore-{attempt}.json"
+    if which == "retire":
+        require(confirm == old, "Retirement requires the exact original volume name.")
+        if saved.get("retired"):
+            print(f"Already retired: {old}")
+            return
+        require(configured == new and len(active) == 1 and mounted(active[0]) == new and
+                active[0]["State"].get("Health", {}).get("Status") == "healthy" and active[0]["State"]["Running"],
+                "Retirement requires a healthy server on the restored volume.")
+        if saved.get("retiring") and not volume_exists(old):
+            save(path, {**saved, "retired": True})
+            return
+    if original and (which in ("retire", "original") or configured == old or any(mounted(s) == old for s in active)):
+        require(not saved.get("retired"), f"Original volume already retired: {old}")
+        result = subprocess.run(["docker", "container", "inspect", saved["hold"]], capture_output=True, text=True)
+        if result.returncode:
+            if "No such container" not in result.stderr and "No such object" not in result.stderr:
+                raise ValueError(result.stderr.strip())
+            raise ValueError(f"The reference container for {old} was removed. Automatic undo and retirement are unavailable. "
+                             f"Run docker volume inspect {old} and verify its contents read-only. To reattach the verified volume, run docker compose stop nook, "
+                             f'set volumes.nook_data to {{"external": true, "name": "{old}"}} in {override}, then run docker compose up -d --wait nook.')
+        held, = json.loads(result.stdout)
+        require(mounted(held) == old and identity(old) == saved["original"], "The original volume has changed identity.")
+    if which == "retire":
+        users = docker("container", "ls", "-aq", "--no-trunc", "--filter", f"volume={old}").split()
+        require(users == [saved["hold"]], f"Another container still mounts {old}. Left the volume in place.")
+        save(path, {**saved, "retiring": True})
+        subprocess.run(["docker", "container", "rm", saved["hold"]], check=True)
+        subprocess.run(["docker", "volume", "rm", "--", old], check=True)
+        save(path, {**saved, "retired": True})
+        return
+    target = saved[which]["Name"]
+    if active and (configured != target or any(mounted(s) != target for s in active)):
+        subprocess.run(["docker", "compose", "stop", "nook"], check=True)
+    save(override, selection(attempt, target))
+    require(config()[:2] == (project, target), f"Compose did not load {override}. Server startup skipped.")
+    subprocess.run(["docker", "compose", "up", "-d", "--wait", "--no-deps", "nook"], check=True)
+    active = servers()
+    require(len(active) == 1 and mounted(active[0]) == target, f"Expected /data to use {target}.")
+    print(f"Serving volume: {target}")
+
+
+try:
+    args = sys.argv[1:]
+    require((len(args) == 2 and args[0] in ("prepare", "use", "undo")) or (len(args) == 3 and args[0] == "retire"),
+            "Usage: restore-volume prepare ARCHIVE | use RESTORE-ID | undo RESTORE-ID | retire RESTORE-ID ORIGINAL-VOLUME")
+    directory = os.open(".", os.O_DIRECTORY)
+    fcntl.flock(directory, fcntl.LOCK_EX)
+    check_override()
+    project, configured, image = config()
+    if args[0] == "prepare":
+        prepare(args[1], project, configured, image)
+    else:
+        which = {"use": "restored", "undo": "original", "retire": "retire"}[args[0]]
+        use(args[1], which, project, configured, *args[2:])
+except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    sys.exit(str(error))

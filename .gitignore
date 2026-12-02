@@ -1,0 +1,13 @@
+node_modules/
+dist/
+tmp/
+*.tsbuildinfo
+# Files the self-hosting and operations docs create in deploy/: the server settings, account passwords, and backups that hold the signing key.
+/deploy/.env
+/deploy/*.txt
+/deploy/*.tar
+# The package that `pnpm pack` writes into the repository root.
+/nook-*.tgz
+/deploy/compose.override.yml
+/deploy/.nook-restore-*
+/deploy/*.tar.????????

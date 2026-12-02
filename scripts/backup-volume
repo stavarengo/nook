@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+
+case "${1-}" in
+    live|stopped) mode=$1 ;;
+    *) echo 'Usage: backup-volume live|stopped ARCHIVE' >&2; exit 1 ;;
+esac
+[ "$#" -eq 2 ]
+archive=$2
+exec 9< .
+flock -x 9
+server=$(docker compose ps -aq nook)
+image=$(docker compose config --images nook)
+if [ -z "$server" ]; then
+    volume=$(docker compose config --format json | python3 -c 'import json, sys; print(json.load(sys.stdin)["volumes"]["nook_data"]["name"])')
+    docker volume inspect -- "$volume" > /dev/null
+fi
+pending=$(mktemp -- "$archive.XXXXXXXX")
+echo "Writing backup to $pending" >&2
+if [ "$mode" = stopped ] && [ -n "$server" ]; then
+    docker compose stop nook
+fi
+docker compose run --rm --no-deps -T nook sh -ec 'nook admin backup --to /tmp/nook-backup >&2 && tar -C /tmp -cf - nook-backup' > "$pending"
+docker run --rm -i --network none "$image" sh -ec 'mkdir /tmp/archive && tar -xf - -C /tmp/archive && nook admin restore --from /tmp/archive/nook-backup' < "$pending"
+sync -- "$pending"
+mv -fT -- "$pending" "$archive"
+sync -- "$(dirname -- "$archive")"
+echo "Saved $archive"
+if [ "$mode" = stopped ] && [ -n "$server" ]; then
+    docker compose up -d --wait --no-deps nook
+fi

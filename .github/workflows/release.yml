@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Check the tag
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/check-tag.mjs
+
+      - name: Install dependencies
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+
+      - name: Run the checks
+        run: pnpm check
+
+      - name: Pack and check the CLI
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          mkdir -p tmp/release
+          pnpm pack --pack-destination tmp/release
+          node scripts/check-package.mjs "tmp/release/nook-$VERSION.tgz"
+          cd tmp/release
+          cp "nook-$VERSION.tgz" nook.tgz
+          sha256sum "nook-$VERSION.tgz" nook.tgz > SHA256SUMS
+
+      - name: Install the CLI in a clean Node.js 22
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: sh scripts/release/smoke-cli.sh tmp/release/nook.tgz "$VERSION"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+
+      - name: Build the image
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          mkdir -p tmp/image
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false \
+            --label "org.opencontainers.image.source=$SOURCE" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --output type=oci,dest=tmp/image/nook.oci.tar .
+
+      - name: Start the image on each platform and compare its files with the CLI package
+        run: |
+          for arch in amd64 arm64; do
+            skopeo copy --override-arch "$arch" oci-archive:tmp/image/nook.oci.tar "docker-daemon:nook-smoke:$arch"
+            sh scripts/release/smoke-image.sh "nook-smoke:$arch" "linux/$arch"
+            sh scripts/release/check-image-files.sh "nook-smoke:$arch" "linux/$arch" tmp/release/nook.tgz
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            tmp/release/
+            tmp/image/
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    # One publisher at a time across all versions, so the version checks below see every release published before this one.
+    concurrency:
+      group: release-publish
+      queue: max
+    env:
+      TAG: ${{ github.ref_name }}
+      EXPECTED_SHA: ${{ github.sha }}
+      VERSION: ${{ needs.build.outputs.version }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/check-tag.mjs
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: tmp
+
+      - name: Sign in to the registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Push the image
+        run: |
+          skopeo copy --all --preserve-digests --digestfile tmp/digest oci-archive:tmp/image/nook.oci.tar "docker://$IMAGE:$VERSION"
+          echo "DIGEST=$(cat tmp/digest)" >> "$GITHUB_ENV"
+
+      # Both platforms were started before the push. Pulling both proves the registry serves every layer; amd64 runs without emulation.
+      - name: Pull the published image and start it
+        run: |
+          docker pull --platform linux/arm64 "$IMAGE@$DIGEST"
+          docker image rm "$IMAGE@$DIGEST"
+          docker pull --platform linux/amd64 "$IMAGE@$DIGEST"
+          sh scripts/release/smoke-image.sh "$IMAGE@$DIGEST" linux/amd64
+
+      - name: Check the tag before making the version the latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release/check-tag.mjs
+
+      - name: Tag the image as MAJOR.MINOR and latest
+        run: |
+          sh scripts/release/check-aliases.sh "$IMAGE" "$VERSION"
+          for tag in "${VERSION%.*}" latest; do
+            skopeo copy --all --preserve-digests "docker://$IMAGE@$DIGEST" "docker://$IMAGE:$tag"
+          done
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          # Drafts this workflow left for the tag when an earlier run failed before publishing. A maintainer's own drafts stay.
+          drafts=$(gh api "repos/$GH_REPO/releases" --paginate --jq '.[] | select(.draft and .tag_name == env.TAG and .author.login == "github-actions[bot]") | .id')
+          for id in $drafts; do
+            gh api --method DELETE "repos/$GH_REPO/releases/$id"
+          done
+          {
+            echo 'Install the CLI, with Node.js 22.18 or newer:'
+            echo
+            echo '```sh'
+            echo "npm install -g $REPOSITORY_URL/releases/download/$TAG/nook-$VERSION.tgz"
+            echo '```'
+            echo
+            echo "Run the server from the image \`$IMAGE:$VERSION\`, for linux/amd64 and linux/arm64. Its digest is \`$DIGEST\`."
+          } > tmp/notes.md
+          # The last look at the tag before the release names it. A tag moved after this still races, which is why release tags must not move while a run is alive.
+          node scripts/release/check-tag.mjs
+          # With assets, gh creates a draft, uploads them, and only then publishes it.
+          gh release create "$TAG" --verify-tag --latest --generate-notes --notes-file tmp/notes.md \
+            "tmp/release/nook-$VERSION.tgz" tmp/release/nook.tgz tmp/release/SHA256SUMS
